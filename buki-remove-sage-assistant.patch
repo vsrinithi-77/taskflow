@@ -1,0 +1,1720 @@
+From ca453f0a9d4e7cf706fd3d71ac2f9f9ad0947e9d Mon Sep 17 00:00:00 2001
+From: Buki Dev <dev@buki.local>
+Date: Sat, 28 Nov 2026 18:26:59 +0530
+Subject: [PATCH] Remove Sage Assistant completely
+
+---
+ .env.example                                  |  12 +-
+ BUILD_NOTES.md                                |  35 --
+ README.md                                     |  88 +---
+ backend/.env.example                          |  12 +-
+ backend/app.js                                |  17 +-
+ backend/config/env.js                         |   4 -
+ backend/middleware/validateQuery.js           | 104 -----
+ backend/models/QueryLog.js                    |  45 --
+ backend/package.json                          |   4 +-
+ backend/routes/query.js                       | 126 ------
+ backend/server.js                             |   2 +-
+ backend/services/sageConnector.js             | 225 ---------
+ backend/tests/api.test.js                     | 427 ------------------
+ frontend/index.html                           |   2 +-
+ frontend/package.json                         |   2 +-
+ .../src/components/IntegrationDashboard.jsx   |  17 +-
+ frontend/src/components/QueryAssistant.jsx    | 291 ------------
+ frontend/src/services/api.js                  |   7 +-
+ package.json                                  |   2 +-
+ render.yaml                                   |   8 -
+ 20 files changed, 31 insertions(+), 1399 deletions(-)
+ delete mode 100644 BUILD_NOTES.md
+ delete mode 100644 backend/middleware/validateQuery.js
+ delete mode 100644 backend/models/QueryLog.js
+ delete mode 100644 backend/routes/query.js
+ delete mode 100644 backend/services/sageConnector.js
+ delete mode 100644 backend/tests/api.test.js
+ delete mode 100644 frontend/src/components/QueryAssistant.jsx
+
+diff --git a/.env.example b/.env.example
+index 19818ac..7456416 100644
+--- a/.env.example
++++ b/.env.example
+@@ -3,8 +3,8 @@ PORT=5000
+ NODE_ENV=development
+ CORS_ORIGIN=http://localhost:5173
+ 
+-# MongoDB (optional for mock/stateless runs; required for persistent query logs)
+-MONGODB_URI=mongodb://localhost:27017/buki_sage
++# MongoDB
++MONGODB_URI=mongodb://localhost:27017/buki
+ 
+ # Target Buki Backend URL (supports BUKI_URL, with fallback to BUKI_API_URL / BUKI_BASE_URL)
+ BUKI_URL=https://my-buki.onrender.com
+@@ -17,11 +17,3 @@ SKIP_TOKEN_PROMPT=true
+ # Set to "true" only in local development if you want to fall back to the dev token when BUKI_API_TOKEN is unset
+ ALLOW_DEV_DEFAULT_TOKEN=false
+ BUKI_TIMEOUT_MS=15000
+-
+-# Sage API Connector
+-SAGE_API_URL=https://api.sage.example.com/v1/query
+-SAGE_API_KEY=replace-with-sage-bearer-token
+-SAGE_TIMEOUT_MS=3000
+-
+-# Set to "false" in production or when connecting to a live Sage API endpoint
+-SAGE_MOCK_MODE=true
+diff --git a/BUILD_NOTES.md b/BUILD_NOTES.md
+deleted file mode 100644
+index 7c493de..0000000
+--- a/BUILD_NOTES.md
++++ /dev/null
+@@ -1,35 +0,0 @@
+-# Step 3 Build Notes — Bring Sage into Buki
+-
+-**Date:** Nov 25, 2026  
+-**Stack:** MongoDB, Mongoose, Express.js, Node.js, React (Vite)
+-
+----
+-
+-## 1. Pre-Code Test List Status
+-
+-> **Environment Note:** During generation in this workspace, terminal execution (`run_command`) was unavailable because `powershell` could not be resolved in `%PATH%`. All automated test cases were implemented in `backend/tests/api.test.js` using Node's built-in `node:test` runner, but **have not yet been executed**. Run `cd backend && npm install && npm test` locally to execute and verify all checks.
+-
+-- [ ] **Valid Query Check** (`tests/api.test.js` — Test 1): Verifies `POST /api/query` with a valid `BUKI_API_TOKEN` returns `200 OK`, contextual markdown answer, citations, latency metadata, and forwards `Authorization: Bearer <SAGE_API_KEY>` to Sage.
+-- [ ] **Malformed/Empty Query Validation** (`tests/api.test.js` — Test 2): Verifies empty string, whitespace-only, 1-char string, non-string (`12345`), missing `query`, and malformed raw JSON all return `400 Bad Request` with `VALIDATION_ERROR`.
+-- [ ] **Authentication Check** (`tests/api.test.js` — Test 3): Verifies missing `Authorization` header, non-Bearer scheme, and invalid Bearer token return `401 Unauthorized` with `UNAUTHORIZED`. Frontend `AuthGate` blocks unauthenticated views and redirects back to sign-in on `401`.
+-- [ ] **Latency & Concurrency Check** (`tests/api.test.js` — Tests 4a & 4b): Verifies `AbortController` aborts stalled Sage requests at the configured timeout (`3000ms` default) returning `504 SAGE_TIMEOUT`, and confirms 10 concurrent valid queries resolve cleanly.
+-
+----
+-
+-## 2. MVP Cut Decisions
+-
+-1. **No Multi-Turn Conversation Caching:** Kept queries stateless single-turn (`POST /api/query`) instead of implementing Redis/MongoDB multi-turn thread memory, keeping latency predictable and backend complexity minimal.
+-2. **No Token-by-Token Streaming (SSE):** Used standard JSON request/response with frontend loading skeleton states to align with the 3-second SLA target and simpler error/timeout recovery.
+-3. **Lightweight Bearer Token Gate vs. Full SSO:** Used `BUKI_API_TOKEN` constant-time Bearer validation (`crypto.timingSafeEqual`) in `backend/middleware/auth.js` with `req.user` attachment, making it easy to swap in JWT/OAuth verification later without changing route handlers.
+-4. **Graceful Optional MongoDB Logging:** `backend/config/db.js` and `backend/routes/query.js` persist `QueryLog` records when MongoDB is connected, but degrade gracefully without blocking `/api/query` if MongoDB is offline during quick local evaluation.
+-
+----
+-
+-## 3. AI Assistance & Manual Verification Checklist
+-
+-- **AI Assistance Used:** Generated full MERN boilerplate, modular `SageConnector` with `AbortController` timeout and mock mode, input/auth middlewares, React UI components, and `node:test` suite.
+-- **Manual Verification To Run Locally:**
+-  1. `cd backend && cp .env.example .env && npm install && npm test`
+-  2. `npm run dev` (verify `GET http://localhost:5000/api/health` returns `200 OK`)
+-  3. `cd frontend && npm install && npm run dev`
+-  4. Test sign-in with invalid token (expect inline error), valid token (`buki-dev-internal-token-change-me`), empty submit (expect validation banner), valid prompt (expect markdown response + latency badge), and `Ctrl+K` shortcut.
+diff --git a/README.md b/README.md
+index edc48bd..2342ec9 100644
+--- a/README.md
++++ b/README.md
+@@ -1,82 +1,20 @@
+-# Bring Sage into Buki
++# Buki Connector Kit
+ 
+-A lightweight internal assistant tool integrating Sage into Buki's workflows using the MERN stack (MongoDB, Express.js, React, Node.js).
++Full-stack MERN application for Buki integration management.
+ 
+-## Project Structure
++## Setup
+ 
+-- `backend/` — Express API server, Bearer auth middleware, input validation, Mongoose `QueryLog` model, modular `SageConnector` (with 3-second `AbortController` timeout), and Node built-in test suite (`tests/api.test.js`).
+-- `frontend/` — Vite + React minimalist internal assistant UI with session token gate, sticky composer (`Ctrl+K` / `Cmd+K`, `Enter` to submit), loading skeletons, inline error banners, and GitHub-flavored Markdown rendering.
+-- `BUILD_NOTES.md` — Step 3 execution log, cut decisions, and pre-code test checklist.
++1. Install dependencies: `npm install`
++2. Copy `.env.example` to `.env` (root and `backend/.env`) and fill in values.
++3. Start backend: `npm run dev:backend`
++4. Start frontend: `npm run dev:frontend`
+ 
+-## Prerequisites
++## Tech Stack
+ 
+-- **Node.js** `>= 18.0.0` (uses built-in `fetch`, `AbortController`, and `node --test`)
+-- **MongoDB** (optional for mock/stateless runs; when running locally, query logs are persisted to `QueryLog`)
++- Frontend: React + Vite
++- Backend: Node.js + Express
++- Database: MongoDB
+ 
+-## Quick Start
++## Testing
+ 
+-### 1. Backend Setup
+-
+-```bash
+-cd backend
+-cp .env.example .env
+-npm install
+-npm test
+-npm run dev
+-```
+-
+-By default, `backend/.env.example` sets `SAGE_MOCK_MODE=true` so you can verify the full request/response flow immediately without live Sage credentials. To connect a live Sage endpoint, update `SAGE_API_URL`, `SAGE_API_KEY`, and set `SAGE_MOCK_MODE=false`.
+-
+-### 2. Frontend Setup
+-
+-```bash
+-cd frontend
+-cp .env.example .env
+-npm install
+-npm run dev
+-```
+-
+-Open `http://localhost:5173` and authenticate with your `BUKI_API_TOKEN` (default dev token in `backend/.env.example`: `buki-dev-internal-token-change-me`).
+-
+-### 3. Single-Command Production Build & Start (Render / Unified Host)
+-
+-From the repository root:
+-
+-```bash
+-npm install && npm run build && npm start
+-```
+-
+-Express automatically serves the built `frontend/dist` bundle on `/` and API routes on `/api/*`. See `render.yaml` for Render Web Service deployment settings.
+-
+-## API Contract
+-
+-### `GET /api/health`
+-Returns service status, database connectivity, and current Sage mode/timeout.
+-
+-### `POST /api/query`
+-Requires `Authorization: Bearer <BUKI_API_TOKEN>`.
+-
+-Request:
+-```json
+-{
+-  "query": "How do I complete Buki engineering onboarding?",
+-  "context": null
+-}
+-```
+-
+-Response (`200 OK`):
+-```json
+-{
+-  "ok": true,
+-  "data": {
+-    "answer": "### Buki Internal Onboarding Checklist...",
+-    "citations": [{ "title": "Engineering Onboarding Runbook", "source": "Buki Wiki / Eng-Ops" }],
+-    "meta": {
+-      "requestId": "sage_...",
+-      "latencyMs": 46,
+-      "provider": "sage-mock",
+-      "timestamp": "2026-11-25T06:00:00.000Z"
+-    }
+-  }
+-}
+-```
++Backend tests: `npm test`
+diff --git a/backend/.env.example b/backend/.env.example
+index 19818ac..7456416 100644
+--- a/backend/.env.example
++++ b/backend/.env.example
+@@ -3,8 +3,8 @@ PORT=5000
+ NODE_ENV=development
+ CORS_ORIGIN=http://localhost:5173
+ 
+-# MongoDB (optional for mock/stateless runs; required for persistent query logs)
+-MONGODB_URI=mongodb://localhost:27017/buki_sage
++# MongoDB
++MONGODB_URI=mongodb://localhost:27017/buki
+ 
+ # Target Buki Backend URL (supports BUKI_URL, with fallback to BUKI_API_URL / BUKI_BASE_URL)
+ BUKI_URL=https://my-buki.onrender.com
+@@ -17,11 +17,3 @@ SKIP_TOKEN_PROMPT=true
+ # Set to "true" only in local development if you want to fall back to the dev token when BUKI_API_TOKEN is unset
+ ALLOW_DEV_DEFAULT_TOKEN=false
+ BUKI_TIMEOUT_MS=15000
+-
+-# Sage API Connector
+-SAGE_API_URL=https://api.sage.example.com/v1/query
+-SAGE_API_KEY=replace-with-sage-bearer-token
+-SAGE_TIMEOUT_MS=3000
+-
+-# Set to "false" in production or when connecting to a live Sage API endpoint
+-SAGE_MOCK_MODE=true
+diff --git a/backend/app.js b/backend/app.js
+index 1eab43b..92abe31 100644
+--- a/backend/app.js
++++ b/backend/app.js
+@@ -4,15 +4,13 @@ const express = require('express');
+ const cors = require('cors');
+ const config = require('./config/env');
+ const { isDatabaseConnected } = require('./config/db');
+-const { createQueryRouter } = require('./routes/query');
+ const { requireAuth } = require('./middleware/auth');
+-const { SageServiceError } = require('./services/sageConnector');
+ const { defaultBukiClient, BukiClientError } = require('./services/bukiClient');
+ 
+ /**
+  * Builds the Express application with injectable dependencies for clean testing.
+  */
+-function createApp({ authMiddleware, sageConnector, bukiClient = defaultBukiClient } = {}) {
++function createApp({ authMiddleware, bukiClient = defaultBukiClient } = {}) {
+   const app = express();
+ 
+   app.use(
+@@ -40,15 +38,10 @@ function createApp({ authMiddleware, sageConnector, bukiClient = defaultBukiClie
+   });
+ 
+   app.get('/api/health', (_req, res) => {
+-    const isMock = sageConnector?.mockMode ?? config.sageMockMode;
+-    const hasSageUrl = Boolean(sageConnector?.apiUrl ?? config.sageApiUrl);
+-
+     res.status(200).json({
+       ok: true,
+-      service: 'buki-sage-backend',
++      service: 'buki-backend',
+       database: isDatabaseConnected() ? 'connected' : 'disconnected',
+-      sageMode: isMock ? 'mock' : hasSageUrl ? 'live' : 'buki-upstream',
+-      timeoutMs: sageConnector?.timeoutMs ?? config.sageTimeoutMs,
+       bukiUrl: bukiClient?.baseUrl || config.bukiUrl,
+       bukiTokenConfigured: Boolean(bukiClient?.apiToken || config.bukiApiToken),
+       skipTokenPrompt: Boolean(config.skipTokenPrompt),
+@@ -69,8 +62,6 @@ function createApp({ authMiddleware, sageConnector, bukiClient = defaultBukiClie
+     }
+   });
+ 
+-  app.use('/api/query', createQueryRouter({ authMiddleware, sageConnector }));
+-
+   app.use('/api', (_req, res) => {
+     res.status(404).json({
+       ok: false,
+@@ -93,7 +84,7 @@ function createApp({ authMiddleware, sageConnector, bukiClient = defaultBukiClie
+     app.get('/', (_req, res) => {
+       res.status(200).json({
+         ok: true,
+-        service: 'buki-sage-backend',
++        service: 'buki-backend',
+         health: '/api/health',
+       });
+     });
+@@ -110,7 +101,7 @@ function createApp({ authMiddleware, sageConnector, bukiClient = defaultBukiClie
+   }
+ 
+   app.use((err, _req, res, _next) => {
+-    if (err instanceof SageServiceError || err instanceof BukiClientError) {
++    if (err instanceof BukiClientError) {
+       return res.status(err.statusCode).json({
+         ok: false,
+         error: {
+diff --git a/backend/config/env.js b/backend/config/env.js
+index 0dd69e5..4a273ea 100644
+--- a/backend/config/env.js
++++ b/backend/config/env.js
+@@ -78,10 +78,6 @@ const config = {
+   bukiApiToken: resolvedToken,
+   bukiTimeoutMs: parsePositiveInt(process.env.BUKI_TIMEOUT_MS, 15000),
+   skipTokenPrompt: resolveSkipTokenPrompt(process.env),
+-  sageApiUrl: normalizeBaseUrl(process.env.SAGE_API_URL || ''),
+-  sageApiKey: (process.env.SAGE_API_KEY || resolvedToken || '').trim(),
+-  sageTimeoutMs: parsePositiveInt(process.env.SAGE_TIMEOUT_MS, 3000),
+-  sageMockMode: process.env.SAGE_MOCK_MODE === 'true',
+ };
+ 
+ /**
+diff --git a/backend/middleware/validateQuery.js b/backend/middleware/validateQuery.js
+deleted file mode 100644
+index 6ac535b..0000000
+--- a/backend/middleware/validateQuery.js
++++ /dev/null
+@@ -1,104 +0,0 @@
+-const MIN_QUERY_LENGTH = 2;
+-const MAX_QUERY_LENGTH = 2000;
+-const MAX_CONTEXT_LENGTH = 4000;
+-
+-/**
+- * Validates incoming POST /api/query payloads.
+- * Ensures `query` is a non-empty string within length bounds and `context` (if given) is valid.
+- */
+-function validateQueryRequest(req, res, next) {
+-  const body = req.body;
+-
+-  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+-    return res.status(400).json({
+-      ok: false,
+-      error: {
+-        code: 'VALIDATION_ERROR',
+-        message: 'Request body must be a JSON object.',
+-      },
+-    });
+-  }
+-
+-  const { query, context } = body;
+-
+-  if (typeof query !== 'string') {
+-    return res.status(400).json({
+-      ok: false,
+-      error: {
+-        code: 'VALIDATION_ERROR',
+-        message: 'Field "query" is required and must be a string.',
+-      },
+-    });
+-  }
+-
+-  const trimmedQuery = query.trim();
+-
+-  if (trimmedQuery.length === 0) {
+-    return res.status(400).json({
+-      ok: false,
+-      error: {
+-        code: 'VALIDATION_ERROR',
+-        message: 'Query cannot be empty or whitespace only.',
+-      },
+-    });
+-  }
+-
+-  if (trimmedQuery.length < MIN_QUERY_LENGTH) {
+-    return res.status(400).json({
+-      ok: false,
+-      error: {
+-        code: 'VALIDATION_ERROR',
+-        message: `Query must be at least ${MIN_QUERY_LENGTH} characters long.`,
+-      },
+-    });
+-  }
+-
+-  if (trimmedQuery.length > MAX_QUERY_LENGTH) {
+-    return res.status(400).json({
+-      ok: false,
+-      error: {
+-        code: 'VALIDATION_ERROR',
+-        message: `Query exceeds maximum length of ${MAX_QUERY_LENGTH} characters.`,
+-      },
+-    });
+-  }
+-
+-  if (context !== undefined) {
+-    const isString = typeof context === 'string';
+-    const isPlainObject = typeof context === 'object' && context !== null && !Array.isArray(context);
+-
+-    if (!isString && !isPlainObject) {
+-      return res.status(400).json({
+-        ok: false,
+-        error: {
+-          code: 'VALIDATION_ERROR',
+-          message: 'Optional "context" field must be a string or JSON object.',
+-        },
+-      });
+-    }
+-
+-    const serializedLength = isString ? context.length : JSON.stringify(context).length;
+-    if (serializedLength > MAX_CONTEXT_LENGTH) {
+-      return res.status(400).json({
+-        ok: false,
+-        error: {
+-          code: 'VALIDATION_ERROR',
+-          message: `Optional "context" exceeds ${MAX_CONTEXT_LENGTH} characters.`,
+-        },
+-      });
+-    }
+-  }
+-
+-  req.validatedQuery = {
+-    query: trimmedQuery,
+-    context: context ?? null,
+-  };
+-
+-  return next();
+-}
+-
+-module.exports = {
+-  validateQueryRequest,
+-  MIN_QUERY_LENGTH,
+-  MAX_QUERY_LENGTH,
+-};
+diff --git a/backend/models/QueryLog.js b/backend/models/QueryLog.js
+deleted file mode 100644
+index bc44e2a..0000000
+--- a/backend/models/QueryLog.js
++++ /dev/null
+@@ -1,45 +0,0 @@
+-const mongoose = require('mongoose');
+-
+-const queryLogSchema = new mongoose.Schema(
+-  {
+-    userId: {
+-      type: String,
+-      required: true,
+-      index: true,
+-    },
+-    query: {
+-      type: String,
+-      required: true,
+-      maxlength: 2000,
+-    },
+-    responsePreview: {
+-      type: String,
+-      default: '',
+-      maxlength: 500,
+-    },
+-    provider: {
+-      type: String,
+-      enum: ['sage', 'sage-mock'],
+-      default: 'sage',
+-    },
+-    latencyMs: {
+-      type: Number,
+-      required: true,
+-      min: 0,
+-    },
+-    status: {
+-      type: String,
+-      enum: ['success', 'error', 'timeout'],
+-      required: true,
+-    },
+-    errorCode: {
+-      type: String,
+-      default: null,
+-    },
+-  },
+-  {
+-    timestamps: true,
+-  }
+-);
+-
+-module.exports = mongoose.model('QueryLog', queryLogSchema);
+diff --git a/backend/package.json b/backend/package.json
+index 5ddafc9..d868d96 100644
+--- a/backend/package.json
++++ b/backend/package.json
+@@ -1,7 +1,7 @@
+ {
+-  "name": "buki-sage-backend",
++  "name": "buki-backend",
+   "version": "1.0.0",
+-  "description": "Express + MongoDB backend for Bring Sage into Buki internal assistant",
++  "description": "Express + MongoDB backend for Buki",
+   "main": "server.js",
+   "scripts": {
+     "start": "node server.js",
+diff --git a/backend/routes/query.js b/backend/routes/query.js
+deleted file mode 100644
+index 3927668..0000000
+--- a/backend/routes/query.js
++++ /dev/null
+@@ -1,126 +0,0 @@
+-const express = require('express');
+-const QueryLog = require('../models/QueryLog');
+-const { isDatabaseConnected } = require('../config/db');
+-const { requireAuth } = require('../middleware/auth');
+-const { validateQueryRequest } = require('../middleware/validateQuery');
+-const { defaultSageConnector, SageServiceError } = require('../services/sageConnector');
+-const { defaultBukiClient, BukiClientError } = require('../services/bukiClient');
+-
+-/**
+- * Persists a query audit record when MongoDB is connected without failing the user request.
+- */
+-async function recordQueryLog(entry) {
+-  if (!isDatabaseConnected()) {
+-    return;
+-  }
+-  try {
+-    await QueryLog.create(entry);
+-  } catch (err) {
+-    console.warn(`[query-log] Failed to persist query log: ${err.message}`);
+-  }
+-}
+-
+-/**
+- * Factory for the /api/query router so tests can inject auth or SageConnector instances.
+- */
+-function createQueryRouter({
+-  authMiddleware = requireAuth,
+-  sageConnector = defaultSageConnector,
+-  bukiClient = defaultBukiClient,
+-} = {}) {
+-  const router = express.Router();
+-
+-  router.post('/', authMiddleware, validateQueryRequest, async (req, res, next) => {
+-    const startedAt = Date.now();
+-    const { query, context } = req.validatedQuery;
+-
+-    try {
+-      const useBukiUpstream = !sageConnector.mockMode && !sageConnector.apiUrl;
+-      const result = useBukiUpstream
+-        ? await bukiClient.query({ query, context })
+-        : await sageConnector.querySage({
+-            query,
+-            context,
+-            user: req.user,
+-          });
+-
+-      const latencyMs = Date.now() - startedAt;
+-
+-      await recordQueryLog({
+-        userId: req.user.id,
+-        query,
+-        responsePreview: result.answer.slice(0, 480),
+-        provider: result.provider,
+-        latencyMs,
+-        status: 'success',
+-      });
+-
+-      return res.status(200).json({
+-        ok: true,
+-        data: {
+-          answer: result.answer,
+-          citations: result.citations,
+-          meta: {
+-            requestId: result.requestId,
+-            latencyMs,
+-            provider: result.provider,
+-            timestamp: new Date().toISOString(),
+-          },
+-        },
+-      });
+-    } catch (err) {
+-      const latencyMs = Date.now() - startedAt;
+-      const isTimeout =
+-        (err instanceof SageServiceError && err.code === 'SAGE_TIMEOUT') ||
+-        (err instanceof BukiClientError && err.code === 'BUKI_TIMEOUT');
+-      const useBukiUpstream = !sageConnector.mockMode && !sageConnector.apiUrl;
+-
+-      await recordQueryLog({
+-        userId: req.user.id,
+-        query,
+-        provider: sageConnector.mockMode ? 'sage-mock' : useBukiUpstream ? 'buki' : 'sage',
+-        latencyMs,
+-        status: isTimeout ? 'timeout' : 'error',
+-        errorCode: err?.code || 'INTERNAL_ERROR',
+-      });
+-
+-      return next(err);
+-    }
+-  });
+-
+-  router.get('/history', authMiddleware, async (req, res, next) => {
+-    try {
+-      if (!isDatabaseConnected()) {
+-        return res.status(200).json({
+-          ok: true,
+-          data: {
+-            items: [],
+-            persistent: false,
+-          },
+-        });
+-      }
+-
+-      const items = await QueryLog.find({ userId: req.user.id })
+-        .sort({ createdAt: -1 })
+-        .limit(15)
+-        .select('query responsePreview provider latencyMs status createdAt')
+-        .lean();
+-
+-      return res.status(200).json({
+-        ok: true,
+-        data: {
+-          items,
+-          persistent: true,
+-        },
+-      });
+-    } catch (err) {
+-      return next(err);
+-    }
+-  });
+-
+-  return router;
+-}
+-
+-module.exports = {
+-  createQueryRouter,
+-};
+diff --git a/backend/server.js b/backend/server.js
+index 9348b8e..1be7830 100644
+--- a/backend/server.js
++++ b/backend/server.js
+@@ -13,7 +13,7 @@ async function startServer() {
+   const app = createApp();
+   app.listen(config.port, () => {
+     console.log(
+-      `[server] Buki Sage backend listening on http://localhost:${config.port} (mockMode=${config.sageMockMode}, bukiUrl=${config.bukiUrl})`
++      `[server] Buki backend listening on http://localhost:${config.port} (bukiUrl=${config.bukiUrl})`
+     );
+   });
+ }
+diff --git a/backend/services/sageConnector.js b/backend/services/sageConnector.js
+deleted file mode 100644
+index a22d557..0000000
+--- a/backend/services/sageConnector.js
++++ /dev/null
+@@ -1,225 +0,0 @@
+-const crypto = require('crypto');
+-const defaultConfig = require('../config/env');
+-
+-class SageServiceError extends Error {
+-  constructor(message, { statusCode = 502, code = 'SAGE_UPSTREAM_ERROR', details = null } = {}) {
+-    super(message);
+-    this.name = 'SageServiceError';
+-    this.statusCode = statusCode;
+-    this.code = code;
+-    this.details = details;
+-  }
+-}
+-
+-/**
+- * Builds deterministic contextual mock responses when SAGE_MOCK_MODE=true.
+- * Allows local verification before live Sage credentials are provisioned.
+- */
+-function buildMockAnswer(query) {
+-  const normalized = query.toLowerCase();
+-
+-  if (normalized.includes('onboard') || normalized.includes('setup') || normalized.includes('access')) {
+-    return {
+-      answer: [
+-        '### Buki Internal Onboarding Checklist',
+-        '',
+-        '1. **Workspace & Repo Access:** Confirm GitHub org invite and clone `buki-core` + `buki-sage`.',
+-        '2. **Environment Secrets:** Copy `.env.example` to `.env` and request your `BUKI_API_TOKEN` from `#eng-ops`.',
+-        '3. **Local Services:** Start MongoDB on port `27017`, backend on `:5000`, and Vite frontend on `:5173`.',
+-        '',
+-        '> **Tip:** Use `Ctrl+K` / `Cmd+K` in Buki Assistant anytime to jump straight to the query bar.',
+-      ].join('\n'),
+-      citations: [
+-        { title: 'Engineering Onboarding Runbook', source: 'Buki Wiki / Eng-Ops' },
+-        { title: 'Local Dev Environment Guide', source: 'Buki Docs / Setup' },
+-      ],
+-    };
+-  }
+-
+-  if (normalized.includes('incident') || normalized.includes('outage') || normalized.includes('timeout')) {
+-    return {
+-      answer: [
+-        '### Incident Triage & Timeout Protocol',
+-        '',
+-        '- **Immediate Check:** Verify `/api/health` returns `200 OK` and check upstream Sage API latency.',
+-        '- **Timeout Policy:** Buki enforces a strict **3,000 ms** timeout on Sage requests via `AbortController` so worker threads never hang.',
+-        '- **Escalation:** Post request ID and latency metrics in `#incidents` if error rate exceeds 2% over 5 minutes.',
+-      ].join('\n'),
+-      citations: [
+-        { title: 'SLA & Timeout Policy', source: 'Buki SRE Playbook' },
+-        { title: 'Sage Connector Architecture', source: 'Internal RFC-014' },
+-      ],
+-    };
+-  }
+-
+-  return {
+-    answer: [
+-      `### Sage Contextual Answer`,
+-      '',
+-      `Here is the operational summary for **"${query}"**:`,
+-      '',
+-      '- **Status:** Query processed cleanly through the Buki ↔ Sage connector pipeline.',
+-      '- **Security:** Authenticated via Bearer token middleware with environment-managed secrets.',
+-      '- **Next Step:** Connect your live `SAGE_API_URL` and `SAGE_API_KEY` in `backend/.env` with `SAGE_MOCK_MODE=false` to query live workspace knowledge.',
+-      '',
+-      '```json',
+-      JSON.stringify({ endpoint: '/api/query', timeoutMs: 3000, mode: 'mock' }, null, 2),
+-      '```',
+-    ].join('\n'),
+-    citations: [
+-      { title: 'Buki × Sage Integration Spec', source: 'Internal Blueprint' },
+-    ],
+-  };
+-}
+-
+-class SageConnector {
+-  constructor(options = {}) {
+-    this.apiUrl = options.apiUrl ?? defaultConfig.sageApiUrl;
+-    this.apiKey = options.apiKey ?? defaultConfig.sageApiKey;
+-    this.timeoutMs = options.timeoutMs ?? defaultConfig.sageTimeoutMs ?? 3000;
+-    this.mockMode = options.mockMode ?? defaultConfig.sageMockMode;
+-    this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
+-  }
+-
+-  /**
+-   * Sends a query to Sage with Bearer auth and a strict request timeout (default 3000ms).
+-   */
+-  async querySage({ query, context = null, user = null }) {
+-    const requestId = `sage_${crypto.randomUUID()}`;
+-
+-    if (this.mockMode) {
+-      await new Promise((resolve) => setTimeout(resolve, 45));
+-      const mock = buildMockAnswer(query);
+-      return {
+-        requestId,
+-        answer: mock.answer,
+-        citations: mock.citations,
+-        provider: 'sage-mock',
+-      };
+-    }
+-
+-    if (!this.apiUrl || !this.apiKey) {
+-      throw new SageServiceError(
+-        'Sage API credentials are missing. Configure SAGE_API_URL and SAGE_API_KEY or enable SAGE_MOCK_MODE=true.',
+-        { statusCode: 500, code: 'SAGE_CONFIG_ERROR' }
+-      );
+-    }
+-
+-    if (typeof this.fetchImpl !== 'function') {
+-      throw new SageServiceError(
+-        'Fetch API is unavailable in this Node runtime (requires Node 18+).',
+-        { statusCode: 500, code: 'SAGE_RUNTIME_ERROR' }
+-      );
+-    }
+-
+-    const controller = new AbortController();
+-    const timeoutHandle = setTimeout(() => controller.abort(), this.timeoutMs);
+-
+-    try {
+-      const response = await this.fetchImpl(this.apiUrl, {
+-        method: 'POST',
+-        headers: {
+-          'Content-Type': 'application/json',
+-          Accept: 'application/json',
+-          Authorization: `Bearer ${this.apiKey}`,
+-          'X-Request-ID': requestId,
+-        },
+-        body: JSON.stringify({
+-          query,
+-          context,
+-          metadata: {
+-            source: 'buki-internal-assistant',
+-            userId: user?.id || 'anonymous',
+-          },
+-        }),
+-        signal: controller.signal,
+-      });
+-
+-      if (response.status === 401 || response.status === 403) {
+-        throw new SageServiceError('Sage API rejected Bearer credentials.', {
+-          statusCode: 502,
+-          code: 'SAGE_AUTH_ERROR',
+-          details: { upstreamStatus: response.status },
+-        });
+-      }
+-
+-      if (!response.ok) {
+-        let errorSnippet = '';
+-        try {
+-          errorSnippet = await response.text();
+-        } catch {
+-          errorSnippet = '';
+-        }
+-        throw new SageServiceError(
+-          `Sage API returned HTTP ${response.status}.`,
+-          {
+-            statusCode: response.status >= 500 ? 502 : response.status,
+-            code: 'SAGE_UPSTREAM_ERROR',
+-            details: errorSnippet ? errorSnippet.slice(0, 300) : null,
+-          }
+-        );
+-      }
+-
+-      let payload;
+-      try {
+-        payload = await response.json();
+-      } catch {
+-        throw new SageServiceError('Sage API returned malformed JSON.', {
+-          statusCode: 502,
+-          code: 'SAGE_INVALID_RESPONSE',
+-        });
+-      }
+-
+-      const answer =
+-        payload?.answer ??
+-        payload?.response ??
+-        payload?.text ??
+-        payload?.data?.answer ??
+-        payload?.message;
+-
+-      if (typeof answer !== 'string' || !answer.trim()) {
+-        throw new SageServiceError('Sage API response did not include an answer payload.', {
+-          statusCode: 502,
+-          code: 'SAGE_INVALID_RESPONSE',
+-        });
+-      }
+-
+-      return {
+-        requestId,
+-        answer: answer.trim(),
+-        citations: Array.isArray(payload?.citations) ? payload.citations : [],
+-        provider: 'sage',
+-      };
+-    } catch (err) {
+-      if (err instanceof SageServiceError) {
+-        throw err;
+-      }
+-
+-      if (err?.name === 'AbortError') {
+-        throw new SageServiceError(
+-          `Sage API timed out after ${this.timeoutMs}ms.`,
+-          {
+-            statusCode: 504,
+-            code: 'SAGE_TIMEOUT',
+-          }
+-        );
+-      }
+-
+-      throw new SageServiceError(
+-        `Failed to reach Sage API: ${err?.message || 'Unknown network error'}`,
+-        {
+-          statusCode: 502,
+-          code: 'SAGE_NETWORK_ERROR',
+-        }
+-      );
+-    } finally {
+-      clearTimeout(timeoutHandle);
+-    }
+-  }
+-}
+-
+-module.exports = {
+-  SageConnector,
+-  SageServiceError,
+-  defaultSageConnector: new SageConnector(),
+-};
+diff --git a/backend/tests/api.test.js b/backend/tests/api.test.js
+deleted file mode 100644
+index 5a4d8fb..0000000
+--- a/backend/tests/api.test.js
++++ /dev/null
+@@ -1,427 +0,0 @@
+-const test = require('node:test');
+-const assert = require('node:assert/strict');
+-const http = require('node:http');
+-
+-const { createApp } = require('../app');
+-const { createAuthMiddleware } = require('../middleware/auth');
+-const { SageConnector } = require('../services/sageConnector');
+-const { BukiClient, BukiClientError } = require('../services/bukiClient');
+-const { resolveBukiUrl, resolveBukiApiToken, parseCorsOrigin, DEFAULT_BUKI_URL } = require('../config/env');
+-const { normalizeBaseUrl, joinUrl } = require('../utils/url');
+-
+-const TEST_BUKI_TOKEN = 'test-buki-internal-token';
+-const TEST_SAGE_KEY = 'test-sage-secret-key';
+-
+-async function startTestServer(connectorOptions = {}) {
+-  const sageConnector = new SageConnector({
+-    apiUrl: 'https://sage.test.local/v1/query',
+-    apiKey: TEST_SAGE_KEY,
+-    timeoutMs: 3000,
+-    mockMode: false,
+-    ...connectorOptions,
+-  });
+-
+-  const app = createApp({
+-    authMiddleware: createAuthMiddleware(() => TEST_BUKI_TOKEN),
+-    sageConnector,
+-  });
+-
+-  const server = http.createServer(app);
+-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+-  const { port } = server.address();
+-
+-  return {
+-    baseUrl: `http://127.0.0.1:${port}`,
+-    close: () => new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+-  };
+-}
+-
+-test('Pre-Code Test 1: Valid Query Check returns contextual answer and forwards Sage Bearer token', async () => {
+-  let capturedAuthHeader = null;
+-  let capturedBody = null;
+-
+-  const mockFetch = async (_url, init) => {
+-    capturedAuthHeader = init.headers.Authorization;
+-    capturedBody = JSON.parse(init.body);
+-    return {
+-      ok: true,
+-      status: 200,
+-      json: async () => ({
+-        answer: '### Deploy Runbook\nUse `npm run deploy` after passing checks.',
+-        citations: [{ title: 'Deploy Docs', source: 'Buki Wiki' }],
+-      }),
+-    };
+-  };
+-
+-  const srv = await startTestServer({ fetchImpl: mockFetch });
+-
+-  try {
+-    const res = await fetch(`${srv.baseUrl}/api/query`, {
+-      method: 'POST',
+-      headers: {
+-        'Content-Type': 'application/json',
+-        Authorization: `Bearer ${TEST_BUKI_TOKEN}`,
+-      },
+-      body: JSON.stringify({ query: 'How do we deploy Buki services?' }),
+-    });
+-
+-    const body = await res.json();
+-
+-    assert.equal(res.status, 200);
+-    assert.equal(body.ok, true);
+-    assert.match(body.data.answer, /Deploy Runbook/);
+-    assert.equal(body.data.citations.length, 1);
+-    assert.equal(body.data.meta.provider, 'sage');
+-    assert.equal(typeof body.data.meta.latencyMs, 'number');
+-    assert.equal(capturedAuthHeader, `Bearer ${TEST_SAGE_KEY}`);
+-    assert.equal(capturedBody.query, 'How do we deploy Buki services?');
+-  } finally {
+-    await srv.close();
+-  }
+-});
+-
+-test('Pre-Code Test 2: Malformed/Empty Query Validation rejects invalid payloads with 400', async () => {
+-  const srv = await startTestServer({ mockMode: true });
+-
+-  try {
+-    const invalidPayloads = [
+-      { query: '' },
+-      { query: '   ' },
+-      { query: 'a' },
+-      { query: 12345 },
+-      {},
+-    ];
+-
+-    for (const payload of invalidPayloads) {
+-      const res = await fetch(`${srv.baseUrl}/api/query`, {
+-        method: 'POST',
+-        headers: {
+-          'Content-Type': 'application/json',
+-          Authorization: `Bearer ${TEST_BUKI_TOKEN}`,
+-        },
+-        body: JSON.stringify(payload),
+-      });
+-      const body = await res.json();
+-      assert.equal(res.status, 400);
+-      assert.equal(body.ok, false);
+-      assert.equal(body.error.code, 'VALIDATION_ERROR');
+-    }
+-
+-    // Malformed raw JSON syntax
+-    const rawRes = await fetch(`${srv.baseUrl}/api/query`, {
+-      method: 'POST',
+-      headers: {
+-        'Content-Type': 'application/json',
+-        Authorization: `Bearer ${TEST_BUKI_TOKEN}`,
+-      },
+-      body: '{"query": "broken json"',
+-    });
+-    const rawBody = await rawRes.json();
+-    assert.equal(rawRes.status, 400);
+-    assert.equal(rawBody.error.code, 'VALIDATION_ERROR');
+-  } finally {
+-    await srv.close();
+-  }
+-});
+-
+-test('Pre-Code Test 3: Authentication Check blocks unauthenticated or unauthorized requests with 401', async () => {
+-  const srv = await startTestServer({ mockMode: true });
+-
+-  try {
+-    const headersList = [
+-      { 'Content-Type': 'application/json' },
+-      { 'Content-Type': 'application/json', Authorization: 'Basic abc123' },
+-      { 'Content-Type': 'application/json', Authorization: 'Bearer wrong-token' },
+-    ];
+-
+-    for (const headers of headersList) {
+-      const res = await fetch(`${srv.baseUrl}/api/query`, {
+-        method: 'POST',
+-        headers,
+-        body: JSON.stringify({ query: 'What is our SLA?' }),
+-      });
+-      const body = await res.json();
+-      assert.equal(res.status, 401);
+-      assert.equal(body.ok, false);
+-      assert.equal(body.error.code, 'UNAUTHORIZED');
+-    }
+-  } finally {
+-    await srv.close();
+-  }
+-});
+-
+-test('Pre-Code Test 4a: Timeout handling aborts stalled Sage requests cleanly with 504', async () => {
+-  const hangingFetch = (_url, init) =>
+-    new Promise((_resolve, reject) => {
+-      init.signal.addEventListener('abort', () => {
+-        const err = new Error('The operation was aborted.');
+-        err.name = 'AbortError';
+-        reject(err);
+-      });
+-    });
+-
+-  const srv = await startTestServer({
+-    timeoutMs: 80,
+-    fetchImpl: hangingFetch,
+-  });
+-
+-  try {
+-    const res = await fetch(`${srv.baseUrl}/api/query`, {
+-      method: 'POST',
+-      headers: {
+-        'Content-Type': 'application/json',
+-        Authorization: `Bearer ${TEST_BUKI_TOKEN}`,
+-      },
+-      body: JSON.stringify({ query: 'Trigger timeout check' }),
+-    });
+-    const body = await res.json();
+-    assert.equal(res.status, 504);
+-    assert.equal(body.ok, false);
+-    assert.equal(body.error.code, 'SAGE_TIMEOUT');
+-  } finally {
+-    await srv.close();
+-  }
+-});
+-
+-test('Pre-Code Test 4b: Latency & Concurrency Check handles 10 simultaneous queries cleanly', async () => {
+-  const fastFetch = async (_url, init) => {
+-    const parsed = JSON.parse(init.body);
+-    await new Promise((r) => setTimeout(r, 25));
+-    return {
+-      ok: true,
+-      status: 200,
+-      json: async () => ({
+-        answer: `Answer for: ${parsed.query}`,
+-      }),
+-    };
+-  };
+-
+-  const srv = await startTestServer({ fetchImpl: fastFetch });
+-
+-  try {
+-    const startedAt = Date.now();
+-    const requests = Array.from({ length: 10 }, (_, idx) =>
+-      fetch(`${srv.baseUrl}/api/query`, {
+-        method: 'POST',
+-        headers: {
+-          'Content-Type': 'application/json',
+-          Authorization: `Bearer ${TEST_BUKI_TOKEN}`,
+-        },
+-        body: JSON.stringify({ query: `Concurrent query #${idx + 1}` }),
+-      }).then(async (res) => ({ status: res.status, body: await res.json() }))
+-    );
+-
+-    const results = await Promise.all(requests);
+-    const totalElapsed = Date.now() - startedAt;
+-
+-    assert.ok(totalElapsed < 2000, `Expected concurrent batch < 2000ms, got ${totalElapsed}ms`);
+-    results.forEach((result, idx) => {
+-      assert.equal(result.status, 200);
+-      assert.equal(result.body.ok, true);
+-      assert.equal(result.body.data.answer, `Answer for: Concurrent query #${idx + 1}`);
+-    });
+-  } finally {
+-    await srv.close();
+-  }
+-});
+-
+-test('URL normalization strips trailing slashes and joins paths without double slashes', () => {
+-  assert.equal(normalizeBaseUrl('https://my-buki.onrender.com///'), 'https://my-buki.onrender.com');
+-  assert.equal(
+-    joinUrl('https://my-buki.onrender.com///', '///api/query'),
+-    'https://my-buki.onrender.com/api/query'
+-  );
+-  assert.equal(
+-    joinUrl('https://my-buki.onrender.com', '/api/health'),
+-    'https://my-buki.onrender.com/api/health'
+-  );
+-});
+-
+-test('resolveBukiUrl respects BUKI_URL > BUKI_API_URL > BUKI_BASE_URL > default', () => {
+-  assert.equal(resolveBukiUrl({}), DEFAULT_BUKI_URL);
+-  assert.equal(
+-    resolveBukiUrl({ BUKI_BASE_URL: 'https://base.example.com/' }),
+-    'https://base.example.com'
+-  );
+-  assert.equal(
+-    resolveBukiUrl({
+-      BUKI_API_URL: 'https://api.example.com/',
+-      BUKI_BASE_URL: 'https://base.example.com/',
+-    }),
+-    'https://api.example.com'
+-  );
+-  assert.equal(
+-    resolveBukiUrl({
+-      BUKI_URL: 'https://my-buki.onrender.com/',
+-      BUKI_API_URL: 'https://api.example.com/',
+-      BUKI_BASE_URL: 'https://base.example.com/',
+-    }),
+-    'https://my-buki.onrender.com'
+-  );
+-});
+-
+-test('BukiClient sends Bearer BUKI_API_TOKEN to normalized Buki URL and fails clearly if token missing', async () => {
+-  const capturedCalls = [];
+-
+-  const client = new BukiClient({
+-    baseUrl: 'https://my-buki.onrender.com///',
+-    apiToken: TEST_BUKI_TOKEN,
+-    fetchImpl: async (url, init) => {
+-      capturedCalls.push({ url, auth: init.headers.Authorization, method: init.method });
+-      if (url.endsWith('/health')) {
+-        return {
+-          ok: true,
+-          status: 200,
+-          json: async () => ({ status: 'ok', service: 'buki-connector-kit' }),
+-        };
+-      }
+-      return {
+-        ok: true,
+-        status: 200,
+-        json: async () => ({
+-          question: 'Who owes us money?',
+-          answer: '2 invoices are overdue.',
+-          figures: [{ label: 'Overdue outstanding', value: 'GBP 12,000' }],
+-          cited: { source: 'sage', syncedAt: '2026-11-25T16:11:45.217Z', records: 25 },
+-        }),
+-      };
+-    },
+-  });
+-
+-  const health = await client.checkHealth();
+-  assert.equal(health.status, 'ok');
+-  assert.equal(capturedCalls[0].url, 'https://my-buki.onrender.com/health');
+-  assert.equal(capturedCalls[0].auth, `Bearer ${TEST_BUKI_TOKEN}`);
+-
+-  const brief = await client.query({ query: 'Who owes us money?' });
+-  assert.match(brief.answer, /2 invoices are overdue/);
+-  assert.match(brief.answer, /Overdue outstanding/);
+-  assert.equal(brief.citations.length, 1);
+-  assert.equal(
+-    capturedCalls[1].url,
+-    'https://my-buki.onrender.com/brief?q=Who%20owes%20us%20money%3F'
+-  );
+-  assert.equal(capturedCalls[1].auth, `Bearer ${TEST_BUKI_TOKEN}`);
+-
+-  const unconfiguredClient = new BukiClient({
+-    baseUrl: 'https://my-buki.onrender.com',
+-    apiToken: '',
+-  });
+-  await assert.rejects(
+-    () => unconfiguredClient.checkHealth(),
+-    (err) => err instanceof BukiClientError && err.code === 'BUKI_CONFIG_ERROR'
+-  );
+-});
+-
+-test('SKIP_TOKEN_PROMPT auto-authenticates requests without Authorization header while rejecting invalid tokens', async () => {
+-  const autoAuthApp = createApp({
+-    authMiddleware: createAuthMiddleware(
+-      () => TEST_BUKI_TOKEN,
+-      () => true
+-    ),
+-    sageConnector: new SageConnector({ mockMode: true }),
+-  });
+-
+-  const server = http.createServer(autoAuthApp);
+-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+-  const { port } = server.address();
+-  const baseUrl = `http://127.0.0.1:${port}`;
+-
+-  try {
+-    const noHeaderRes = await fetch(`${baseUrl}/api/query`, {
+-      method: 'POST',
+-      headers: { 'Content-Type': 'application/json' },
+-      body: JSON.stringify({ query: 'Auto-auth check' }),
+-    });
+-    assert.equal(noHeaderRes.status, 200);
+-    const noHeaderBody = await noHeaderRes.json();
+-    assert.equal(noHeaderBody.ok, true);
+-
+-    const badHeaderRes = await fetch(`${baseUrl}/api/query`, {
+-      method: 'POST',
+-      headers: {
+-        'Content-Type': 'application/json',
+-        Authorization: 'Bearer invalid-token',
+-      },
+-      body: JSON.stringify({ query: 'Bad token check' }),
+-    });
+-    assert.equal(badHeaderRes.status, 401);
+-  } finally {
+-    await new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+-  }
+-});
+-
+-test('resolveBukiApiToken never falls back to dev token in production', () => {
+-  assert.equal(resolveBukiApiToken({ NODE_ENV: 'production' }), '');
+-  assert.equal(
+-    resolveBukiApiToken({ NODE_ENV: 'production', ALLOW_DEV_DEFAULT_TOKEN: 'true' }),
+-    ''
+-  );
+-  assert.equal(
+-    resolveBukiApiToken({ NODE_ENV: 'development', ALLOW_DEV_DEFAULT_TOKEN: 'true' }),
+-    'buki-dev-internal-token-change-me'
+-  );
+-  assert.deepEqual(
+-    parseCorsOrigin('https://sri-s-buki.onrender.com/, http://localhost:5173/'),
+-    ['https://sri-s-buki.onrender.com', 'http://localhost:5173']
+-  );
+-});
+-
+-test('BukiClient rejects non-JSON or missing answer with 502 BUKI_INVALID_RESPONSE', async () => {
+-  const nonJsonClient = new BukiClient({
+-    baseUrl: 'https://my-buki.onrender.com',
+-    apiToken: TEST_BUKI_TOKEN,
+-    fetchImpl: async () => ({
+-      ok: true,
+-      status: 200,
+-      json: async () => {
+-        throw new SyntaxError('Unexpected token <');
+-      },
+-    }),
+-  });
+-  await assert.rejects(
+-    () => nonJsonClient.checkHealth(),
+-    (err) => err instanceof BukiClientError && err.code === 'BUKI_INVALID_RESPONSE' && err.statusCode === 502
+-  );
+-
+-  const emptyAnswerClient = new BukiClient({
+-    baseUrl: 'https://my-buki.onrender.com',
+-    apiToken: TEST_BUKI_TOKEN,
+-    fetchImpl: async () => ({
+-      ok: true,
+-      status: 200,
+-      json: async () => ({ question: 'test', answer: '' }),
+-    }),
+-  });
+-  await assert.rejects(
+-    () => emptyAnswerClient.query({ query: 'test' }),
+-    (err) => err instanceof BukiClientError && err.code === 'BUKI_INVALID_RESPONSE' && err.statusCode === 502
+-  );
+-});
+-
+-test('Missing BUKI_API_TOKEN returns 503 AUTH_NOT_CONFIGURED even when SKIP_TOKEN_PROMPT is enabled', async () => {
+-  const misconfiguredApp = createApp({
+-    authMiddleware: createAuthMiddleware(
+-      () => '',
+-      () => true
+-    ),
+-    sageConnector: new SageConnector({ mockMode: true }),
+-  });
+-
+-  const server = http.createServer(misconfiguredApp);
+-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+-  const { port } = server.address();
+-
+-  try {
+-    const res = await fetch(`http://127.0.0.1:${port}/api/query`, {
+-      method: 'POST',
+-      headers: { 'Content-Type': 'application/json' },
+-      body: JSON.stringify({ query: 'Check missing token' }),
+-    });
+-    const body = await res.json();
+-    assert.equal(res.status, 503);
+-    assert.equal(body.error.code, 'AUTH_NOT_CONFIGURED');
+-  } finally {
+-    await new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+-  }
+-});
+diff --git a/frontend/index.html b/frontend/index.html
+index ab57de4..37aa7db 100644
+--- a/frontend/index.html
++++ b/frontend/index.html
+@@ -3,7 +3,7 @@
+   <head>
+     <meta charset="UTF-8" />
+     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+-    <title>Buki Sage Connector — Integration Dashboard</title>
++    <title>Buki - Integration Dashboard</title>
+     <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+     <script id="tailwind-config">
+       globalThis.tailwind = globalThis.tailwind || {};
+diff --git a/frontend/package.json b/frontend/package.json
+index 8a737a1..fd7b18b 100644
+--- a/frontend/package.json
++++ b/frontend/package.json
+@@ -1,5 +1,5 @@
+ {
+-  "name": "buki-sage-frontend",
++  "name": "buki-frontend",
+   "version": "1.0.0",
+   "private": true,
+   "type": "module",
+diff --git a/frontend/src/components/IntegrationDashboard.jsx b/frontend/src/components/IntegrationDashboard.jsx
+index a73ead5..a88c755 100644
+--- a/frontend/src/components/IntegrationDashboard.jsx
++++ b/frontend/src/components/IntegrationDashboard.jsx
+@@ -1,5 +1,4 @@
+ import { useEffect, useState } from 'react';
+-import QueryAssistant from './QueryAssistant';
+ import { checkBukiHealth, fetchHealth } from '../services/api';
+ 
+ const INITIAL_MAPPINGS = [
+@@ -111,10 +110,7 @@ const VIEW_META = {
+     title: 'Integration Overview',
+     subtitle: 'Monitor Sage ledger health, expense category mappings, and automated sync activity.',
+   },
+-  assistant: {
+-    title: 'Buki × Sage Assistant',
+-    subtitle: 'Ask questions against your connected Buki & Sage workspace.',
+-  },
++
+   mappings: {
+     title: 'Account & Tax Mappings',
+     subtitle: 'Map Buki expense categories and tax codes to your Sage Intacct Chart of Accounts.',
+@@ -288,7 +284,7 @@ export default function IntegrationDashboard() {
+ 
+   const navItems = [
+     { id: 'dashboard', label: 'Dashboard', icon: 'dashboard' },
+-    { id: 'assistant', label: 'Sage Assistant', icon: 'sparkles' },
++
+     { id: 'mappings', label: 'Mappings', icon: 'account_tree', badge: unmappedCount, badgeTone: 'warning' },
+     { id: 'logs', label: 'Sync Logs', icon: 'receipt_long', badge: failedCount, badgeTone: 'error' },
+     { id: 'settings', label: 'Settings', icon: 'settings' },
+@@ -428,7 +424,7 @@ export default function IntegrationDashboard() {
+             <div className="inline-flex flex-wrap items-center p-gutter-xs rounded-sm bg-light-surface-container border border-light-outline-variant self-start">
+               {[
+                 { id: 'dashboard', label: 'Overview' },
+-                { id: 'assistant', label: 'Sage Assistant' },
++
+                 { id: 'mappings', label: 'Mappings' },
+                 { id: 'logs', label: 'Sync Logs' },
+                 { id: 'settings', label: 'Settings' },
+@@ -474,13 +470,6 @@ export default function IntegrationDashboard() {
+             </div>
+           )}
+ 
+-          {/* Assistant View */}
+-          {activeView === 'assistant' && (
+-            <div className="bg-light-surface-container-lowest border border-light-outline-variant rounded overflow-hidden">
+-              <QueryAssistant />
+-            </div>
+-          )}
+-
+           {/* Overview Section */}
+           {activeView === 'dashboard' && (
+             <section className="flex flex-col gap-gutter-xl">
+diff --git a/frontend/src/components/QueryAssistant.jsx b/frontend/src/components/QueryAssistant.jsx
+deleted file mode 100644
+index 9d06c55..0000000
+--- a/frontend/src/components/QueryAssistant.jsx
++++ /dev/null
+@@ -1,291 +0,0 @@
+-import { useEffect, useRef, useState } from 'react';
+-import ReactMarkdown from 'react-markdown';
+-import remarkGfm from 'remark-gfm';
+-import {
+-  AlertCircle,
+-  Check,
+-  Clock,
+-  Copy,
+-  CornerDownLeft,
+-  Loader2,
+-  RotateCcw,
+-  Sparkles,
+-  Terminal,
+-} from 'lucide-react';
+-import { submitSageQuery } from '../services/api';
+-
+-const QUICK_PROMPTS = [
+-  'How do I complete Buki engineering onboarding and local setup?',
+-  'What is our incident triage and 3-second Sage timeout protocol?',
+-  'Summarize Buki internal API authentication requirements.',
+-];
+-
+-const MAX_QUERY_LENGTH = 2000;
+-
+-function ResponseSkeleton() {
+-  return (
+-    <div className="answer-card skeleton-card" aria-busy="true" aria-label="Loading Sage response">
+-      <div className="skeleton-header">
+-        <Loader2 size={15} className="spin" />
+-        <span>Querying Sage...</span>
+-      </div>
+-      <div className="skeleton-line wide" />
+-      <div className="skeleton-line medium" />
+-      <div className="skeleton-line wide" />
+-      <div className="skeleton-line short" />
+-    </div>
+-  );
+-}
+-
+-export default function QueryAssistant() {
+-  const [query, setQuery] = useState('');
+-  const [entries, setEntries] = useState([]);
+-  const [loading, setLoading] = useState(false);
+-  const [error, setError] = useState(null);
+-  const [copiedId, setCopiedId] = useState(null);
+-
+-  const inputRef = useRef(null);
+-  const feedEndRef = useRef(null);
+-
+-  useEffect(() => {
+-    function handleGlobalShortcut(e) {
+-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+-        e.preventDefault();
+-        inputRef.current?.focus();
+-      }
+-    }
+-    window.addEventListener('keydown', handleGlobalShortcut);
+-    return () => window.removeEventListener('keydown', handleGlobalShortcut);
+-  }, []);
+-
+-  useEffect(() => {
+-    feedEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+-  }, [entries, loading]);
+-
+-  async function runQuery(rawText) {
+-    const trimmed = rawText.trim();
+-
+-    if (!trimmed) {
+-      setError({
+-        code: 'VALIDATION_ERROR',
+-        message: 'Please enter a question before submitting.',
+-      });
+-      inputRef.current?.focus();
+-      return;
+-    }
+-
+-    if (trimmed.length < 2) {
+-      setError({
+-        code: 'VALIDATION_ERROR',
+-        message: 'Query must be at least 2 characters long.',
+-      });
+-      return;
+-    }
+-
+-    setError(null);
+-    setLoading(true);
+-
+-    try {
+-      const result = await submitSageQuery({ query: trimmed });
+-      setEntries((prev) => [
+-        ...prev,
+-        {
+-          id: result.data.meta.requestId,
+-          query: trimmed,
+-          answer: result.data.answer,
+-          citations: result.data.citations || [],
+-          meta: result.data.meta,
+-        },
+-      ]);
+-      setQuery('');
+-    } catch (err) {
+-      setError({
+-        code: err.code || 'ERROR',
+-        message: err.message || 'Failed to fetch answer from Sage.',
+-        retryableQuery: trimmed,
+-      });
+-    } finally {
+-      setLoading(false);
+-      inputRef.current?.focus();
+-    }
+-  }
+-
+-  function handleFormSubmit(e) {
+-    e.preventDefault();
+-    if (!loading) {
+-      runQuery(query);
+-    }
+-  }
+-
+-  function handleKeyDown(e) {
+-    if (e.key === 'Enter' && !e.shiftKey) {
+-      e.preventDefault();
+-      if (!loading) {
+-        runQuery(query);
+-      }
+-    } else if (e.key === 'Escape') {
+-      setError(null);
+-      setQuery('');
+-    }
+-  }
+-
+-  async function handleCopy(id, text) {
+-    try {
+-      await navigator.clipboard.writeText(text);
+-      setCopiedId(id);
+-      setTimeout(() => setCopiedId(null), 1600);
+-    } catch {
+-      // Clipboard API may be unavailable in restricted contexts
+-    }
+-  }
+-
+-  return (
+-    <div className="assistant-layout">
+-      <header className="topbar">
+-        <div className="topbar-left">
+-          <div className="brand-dot" />
+-          <span className="brand-title">Buki × Sage</span>
+-        </div>
+-
+-        <div className="topbar-right">
+-          <span className="shortcut-hint">
+-            <kbd>Ctrl</kbd>+<kbd>K</kbd> to focus
+-          </span>
+-        </div>
+-      </header>
+-
+-      <main className="feed-container">
+-        {entries.length === 0 && !loading && (
+-          <section className="empty-state">
+-            <div className="empty-icon">
+-              <Sparkles size={20} />
+-            </div>
+-            <h2>Ask Sage anything about Buki workflows</h2>
+-            <p>
+-              Instant contextual answers with 3-second SLA timeout protection and server-managed
+-              access.
+-            </p>
+-            <div className="prompt-chips">
+-              {QUICK_PROMPTS.map((prompt) => (
+-                <button
+-                  key={prompt}
+-                  type="button"
+-                  className="prompt-chip"
+-                  onClick={() => runQuery(prompt)}
+-                >
+-                  <Terminal size={13} />
+-                  <span>{prompt}</span>
+-                </button>
+-              ))}
+-            </div>
+-          </section>
+-        )}
+-
+-        <div className="entries-list">
+-          {entries.map((entry) => (
+-            <article key={entry.id} className="qa-pair">
+-              <div className="question-bubble">{entry.query}</div>
+-
+-              <div className="answer-card">
+-                <div className="answer-meta-bar">
+-                  <span className="provider-tag">{entry.meta.provider}</span>
+-                  <span className="latency-tag">
+-                    <Clock size={12} />
+-                    {entry.meta.latencyMs} ms
+-                  </span>
+-                  <button
+-                    type="button"
+-                    className="copy-btn"
+-                    onClick={() => handleCopy(entry.id, entry.answer)}
+-                    title="Copy markdown answer"
+-                  >
+-                    {copiedId === entry.id ? <Check size={13} /> : <Copy size={13} />}
+-                    {copiedId === entry.id ? 'Copied' : 'Copy'}
+-                  </button>
+-                </div>
+-
+-                <div className="markdown-body">
+-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{entry.answer}</ReactMarkdown>
+-                </div>
+-
+-                {entry.citations.length > 0 && (
+-                  <div className="citations-row">
+-                    <span className="citations-label">Sources:</span>
+-                    {entry.citations.map((cite, idx) => (
+-                      <span key={`${entry.id}-cite-${idx}`} className="citation-pill">
+-                        {cite.title || cite.source || 'Internal Doc'}
+-                        {cite.source && cite.title ? ` · ${cite.source}` : ''}
+-                      </span>
+-                    ))}
+-                  </div>
+-                )}
+-              </div>
+-            </article>
+-          ))}
+-
+-          {loading && <ResponseSkeleton />}
+-          <div ref={feedEndRef} />
+-        </div>
+-      </main>
+-
+-      <footer className="sticky-composer">
+-        <div className="composer-inner">
+-          {error && (
+-            <div className="error-banner" role="alert">
+-              <AlertCircle size={16} />
+-              <div className="error-text">
+-                <strong>{error.code}:</strong> {error.message}
+-              </div>
+-              {error.retryableQuery && (
+-                <button
+-                  type="button"
+-                  className="retry-btn"
+-                  onClick={() => runQuery(error.retryableQuery)}
+-                  disabled={loading}
+-                >
+-                  <RotateCcw size={13} />
+-                  Retry
+-                </button>
+-              )}
+-            </div>
+-          )}
+-
+-          <form onSubmit={handleFormSubmit} className="query-form">
+-            <textarea
+-              ref={inputRef}
+-              rows={2}
+-              value={query}
+-              maxLength={MAX_QUERY_LENGTH}
+-              onChange={(e) => {
+-                setQuery(e.target.value);
+-                if (error) setError(null);
+-              }}
+-              onKeyDown={handleKeyDown}
+-              placeholder="Ask Sage about runbooks, APIs, onboarding, or operational workflows..."
+-              disabled={loading}
+-              aria-label="Ask Sage"
+-            />
+-            <div className="composer-actions">
+-              <span className="char-counter">
+-                {query.length}/{MAX_QUERY_LENGTH}
+-              </span>
+-              <button type="submit" className="btn-primary submit-btn" disabled={loading}>
+-                {loading ? (
+-                  <>
+-                    <Loader2 size={15} className="spin" />
+-                    Asking...
+-                  </>
+-                ) : (
+-                  <>
+-                    Ask Sage
+-                    <CornerDownLeft size={14} />
+-                  </>
+-                )}
+-              </button>
+-            </div>
+-          </form>
+-        </div>
+-      </footer>
+-    </div>
+-  );
+-}
+diff --git a/frontend/src/services/api.js b/frontend/src/services/api.js
+index 5bca06c..7e68099 100644
+--- a/frontend/src/services/api.js
++++ b/frontend/src/services/api.js
+@@ -83,9 +83,4 @@ export function checkBukiHealth() {
+   return requestJson('/api/buki/health', { method: 'GET' });
+ }
+ 
+-export function submitSageQuery({ query }) {
+-  return requestJson('/api/query', {
+-    method: 'POST',
+-    body: { query },
+-  });
+-}
++
+diff --git a/package.json b/package.json
+index 7ed232e..b3709e3 100644
+--- a/package.json
++++ b/package.json
+@@ -2,7 +2,7 @@
+   "name": "buki-connector-kit",
+   "version": "1.0.0",
+   "private": true,
+-  "description": "Bring Sage into Buki — full-stack MERN internal assistant",
++  "description": "Buki connector kit",
+   "scripts": {
+     "postinstall": "npm --prefix backend install && npm --prefix frontend install --include=dev",
+     "build": "npm --prefix frontend run build",
+diff --git a/render.yaml b/render.yaml
+index 1e3c2c5..6d8b0ef 100644
+--- a/render.yaml
++++ b/render.yaml
+@@ -15,15 +15,7 @@ services:
+         generateValue: true
+       - key: SKIP_TOKEN_PROMPT
+         value: "true"
+-      - key: SAGE_MOCK_MODE
+-        value: "false"
+-      - key: SAGE_TIMEOUT_MS
+-        value: "3000"
+       - key: BUKI_TIMEOUT_MS
+         value: "15000"
+       - key: MONGODB_URI
+         sync: false
+-      - key: SAGE_API_URL
+-        sync: false
+-      - key: SAGE_API_KEY
+-        sync: false
+-- 
+2.56.1.windows.1
+
