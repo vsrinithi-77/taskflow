@@ -1,6 +1,5 @@
-// Main entry point for the Duki client application
-// TODO: Set up routing and layout in Phase 3
+import IntegrationDashboard from './components/IntegrationDashboard.jsx';
 
 export default function App() {
-  return null;
+  return <IntegrationDashboard />;
 }
